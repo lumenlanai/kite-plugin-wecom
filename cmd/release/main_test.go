@@ -1,0 +1,152 @@
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestBuild(t *testing.T) {
+	root, dist := t.TempDir(), t.TempDir()
+	t.Chdir(root)
+	manifest := []byte(" {\n  \"name\": \"fixture\", \"version\": \"1.0.0\", \"extensions\": {\"com.lumenlan.kite\": {\"protocol\": \"1.5\"}}\n}\n")
+	if err := os.WriteFile("plugin.json", manifest, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantPlatforms := []string{"any", "darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64", "windows-amd64", "windows-arm64"}
+	for _, platform := range wantPlatforms {
+		filename := filepath.Join(dist, "fixture-1.0.0-"+platform+".zip")
+		if err := os.WriteFile(filename, []byte("zip fixture "+platform), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Setenv("RELEASE_TAG", "v1.0.0")
+	if err := run([]string{"build", "-dist", dist}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dist, "release.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Name           string   `json:"name"`
+		Version        string   `json:"version"`
+		Protocol       string   `json:"protocol"`
+		MinCore        string   `json:"minCore"`
+		Source         string   `json:"source"`
+		App            bool     `json:"app"`
+		NotifyEvents   []string `json:"notifyEvents"`
+		ManifestSHA256 string   `json:"manifestSha256"`
+		Artifacts      []struct {
+			Platform string `json:"platform"`
+			URL      string `json:"url"`
+			SHA256   string `json:"sha256"`
+		} `json:"artifacts"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "fixture" || got.Version != "1.0.0" || got.Protocol != "1.5" ||
+		got.MinCore != "v0.55.0" || got.Source != "official" || got.App ||
+		!slices.Equal(got.NotifyEvents, []string{"authz_pending", "delegation_done", "delegation_failed", "machine_offline"}) ||
+		got.ManifestSHA256 != fmt.Sprintf("%x", sha256.Sum256(manifest)) {
+		t.Fatalf("unexpected release metadata: %s", raw)
+	}
+	var platforms []string
+	for _, artifact := range got.Artifacts {
+		platforms = append(platforms, artifact.Platform)
+		want := "https://plugins.lumenlan.com/v1/packages/fixture/1.0.0/fixture-1.0.0-" + artifact.Platform + ".zip"
+		if artifact.URL != want || artifact.SHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte("zip fixture "+artifact.Platform))) {
+			t.Errorf("unexpected artifact: %+v", artifact)
+		}
+	}
+	if !slices.Equal(platforms, wantPlatforms) {
+		t.Fatalf("platforms = %v, want %v", platforms, wantPlatforms)
+	}
+	copied, err := os.ReadFile(filepath.Join(dist, "plugin.json"))
+	if err != nil || !bytes.Equal(copied, manifest) {
+		t.Fatalf("manifest was not copied byte-for-byte: %v", err)
+	}
+
+	t.Setenv("RELEASE_TAG", "v2.0.0")
+	if err := run([]string{"build", "-dist", dist}); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("mismatched tag was accepted: %v", err)
+	}
+}
+
+// Kite refuses a protocol 1.5 package with tools that has no skills/<name>/SKILL.md.
+func TestPackagesCarryTheGuide(t *testing.T) {
+	raw, err := os.ReadFile("../../plugin.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct{ Name, Version string }
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if output, err := exec.Command("make", "-C", "../..", "package", "CURDIR="+out, "GO=true").CombinedOutput(); err != nil {
+		t.Fatalf("make package: %v\n%s", err, output)
+	}
+	guide := "skills/" + manifest.Name + "/SKILL.md"
+	binary := "bin/kite-plugin-" + manifest.Name
+	for _, platform := range []string{"any", "darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64", "windows-amd64", "windows-arm64"} {
+		archive, err := zip.OpenReader(filepath.Join(out, "dist", manifest.Name+"-"+manifest.Version+"-"+platform+".zip"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		file, err := archive.Open(guide)
+		if err != nil {
+			archive.Close()
+			t.Fatalf("%s: package has no %s: %v", platform, guide, err)
+		}
+		body, err := io.ReadAll(file)
+		_ = file.Close()
+		_ = archive.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(string(body), "---\nname: "+manifest.Name+"\ndescription: ") {
+			t.Fatalf("%s: %s must be named after the plugin", platform, guide)
+		}
+		if platform == "any" {
+			continue
+		}
+		archive, err = zip.OpenReader(filepath.Join(out, "dist", manifest.Name+"-"+manifest.Version+"-"+platform+".zip"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(platform, "windows-") {
+			mcpFile, err := archive.Open("mcp.json")
+			if err != nil {
+				_ = archive.Close()
+				t.Fatal(err)
+			}
+			mcpBody, err := io.ReadAll(mcpFile)
+			_ = mcpFile.Close()
+			if err != nil || !strings.Contains(string(mcpBody), `"./bin/kite-plugin-`+manifest.Name+`.exe"`) {
+				_ = archive.Close()
+				t.Fatalf("windows package mcp.json = %s (%v)", mcpBody, err)
+			}
+		}
+		_ = archive.Close()
+	}
+	_ = binary
+	for _, input := range []string{"../../Makefile", "../../" + guide, "../../plugin.json", "../../mcp.json"} {
+		if _, err := os.ReadFile(input); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

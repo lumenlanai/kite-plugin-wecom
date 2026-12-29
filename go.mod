@@ -1,0 +1,5 @@
+module github.com/lumenlanai/kite-plugin-wecom
+
+go 1.26.12
+
+require github.com/lumenlanai/kite/pluginsdk v0.5.1-0.20261229160021-0722566d6332
