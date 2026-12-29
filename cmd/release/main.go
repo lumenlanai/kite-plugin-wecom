@@ -12,14 +12,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 )
 
 const (
 	extensionID   = "com.lumenlan.kite"
 	packageOrigin = "https://plugins.lumenlan.com/v1/packages"
 )
-
-var notifyEvents = []string{"authz_pending", "delegation_done", "delegation_failed", "machine_offline"}
 
 var (
 	namePattern    = regexp.MustCompile(`^[a-z][a-z0-9-]{1,39}$`)
@@ -72,26 +71,56 @@ func build(manifestPath, dist string) error {
 		return err
 	}
 	var manifest struct {
-		Name       string `json:"name"`
-		Version    string `json:"version"`
-		Extensions struct {
-			Kite struct {
-				Protocol string `json:"protocol"`
-				Notify   *struct {
-					Events []string `json:"events"`
-				} `json:"notify"`
-				App any `json:"app"`
-			} `json:"com.lumenlan.kite"`
-		} `json:"extensions"`
+		Name       string                     `json:"name"`
+		Version    string                     `json:"version"`
+		Extensions map[string]json.RawMessage `json:"extensions"`
 	}
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		return err
 	}
-	if manifest.Extensions.Kite.Notify != nil && !slices.Equal(manifest.Extensions.Kite.Notify.Events, notifyEvents) {
-		return errors.New("plugin.json notify events do not match the release metadata")
+	var topFields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &topFields); err != nil || topFields == nil {
+		return errors.New("plugin.json is not a JSON object")
+	}
+	for key := range topFields {
+		if strings.EqualFold(key, "app") {
+			return errors.New("plugin.json must not declare an app")
+		}
+	}
+	extensionRaw, present := manifest.Extensions[extensionID]
+	if !present {
+		return errors.New("plugin.json has no Kite extension")
+	}
+	var extensionFields map[string]json.RawMessage
+	if err := json.Unmarshal(extensionRaw, &extensionFields); err != nil || extensionFields == nil {
+		return errors.New("plugin.json has an invalid Kite extension")
+	}
+	for key := range extensionFields {
+		if strings.EqualFold(key, "app") {
+			return errors.New("plugin.json must not declare an app")
+		}
+	}
+	var extension struct {
+		Protocol string `json:"protocol"`
+		Notify   *struct {
+			Events []string `json:"events"`
+		} `json:"notify"`
+	}
+	if err := json.Unmarshal(extensionRaw, &extension); err != nil {
+		return errors.New("plugin.json has an invalid Kite extension")
+	}
+	if extension.Notify == nil || len(extension.Notify.Events) == 0 {
+		return errors.New("plugin.json must declare notify.events")
+	}
+	seen := make(map[string]bool, len(extension.Notify.Events))
+	for _, event := range extension.Notify.Events {
+		if !validNotifyEvent(event) || seen[event] {
+			return errors.New("plugin.json has an invalid notify event")
+		}
+		seen[event] = true
 	}
 	if !namePattern.MatchString(manifest.Name) || !versionPattern.MatchString(manifest.Version) ||
-		manifest.Extensions.Kite.Protocol != "1.5" {
+		extension.Protocol != "1.5" {
 		return errors.New("plugin.json has an invalid name, version or protocol")
 	}
 	if tag, set := os.LookupEnv("RELEASE_TAG"); set && tag != "v"+manifest.Version {
@@ -101,11 +130,11 @@ func build(manifestPath, dist string) error {
 	metadata := release{
 		Name:           manifest.Name,
 		Version:        manifest.Version,
-		Protocol:       manifest.Extensions.Kite.Protocol,
+		Protocol:       extension.Protocol,
 		MinCore:        "v0.55.0",
 		Source:         "official",
 		App:            false,
-		NotifyEvents:   slices.Clone(notifyEvents),
+		NotifyEvents:   slices.Clone(extension.Notify.Events),
 		ManifestSHA256: hex.EncodeToString(sum[:]),
 	}
 	platforms := []string{"linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64", "windows-arm64", "any"}
@@ -131,6 +160,14 @@ func build(manifestPath, dist string) error {
 		return err
 	}
 	return os.WriteFile(filepath.Join(dist, "release.json"), append(body, '\n'), 0o644)
+}
+
+func validNotifyEvent(event string) bool {
+	switch event {
+	case "authz_pending", "delegation_done", "delegation_failed", "machine_offline":
+		return true
+	}
+	return false
 }
 
 func fileSHA256(path string) (string, error) {

@@ -18,7 +18,7 @@ import (
 func TestBuild(t *testing.T) {
 	root, dist := t.TempDir(), t.TempDir()
 	t.Chdir(root)
-	manifest := []byte(" {\n  \"name\": \"fixture\", \"version\": \"1.0.0\", \"extensions\": {\"com.lumenlan.kite\": {\"protocol\": \"1.5\"}}\n}\n")
+	manifest := []byte(" {\n  \"name\": \"fixture\", \"version\": \"1.0.0\", \"extensions\": {\"com.lumenlan.kite\": {\"protocol\": \"1.5\", \"notify\": {\"events\": [\"authz_pending\", \"machine_offline\"]}}}\n}\n")
 	if err := os.WriteFile("plugin.json", manifest, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestBuild(t *testing.T) {
 	}
 	if got.Name != "fixture" || got.Version != "1.0.0" || got.Protocol != "1.5" ||
 		got.MinCore != "v0.55.0" || got.Source != "official" || got.App ||
-		!slices.Equal(got.NotifyEvents, []string{"authz_pending", "delegation_done", "delegation_failed", "machine_offline"}) ||
+		!slices.Equal(got.NotifyEvents, []string{"authz_pending", "machine_offline"}) ||
 		got.ManifestSHA256 != fmt.Sprintf("%x", sha256.Sum256(manifest)) {
 		t.Fatalf("unexpected release metadata: %s", raw)
 	}
@@ -83,6 +83,54 @@ func TestBuild(t *testing.T) {
 	t.Setenv("RELEASE_TAG", "v2.0.0")
 	if err := run([]string{"build", "-dist", dist}); err == nil || !strings.Contains(err.Error(), "does not match") {
 		t.Fatalf("mismatched tag was accepted: %v", err)
+	}
+}
+
+func TestBuildRejectsMissingNotifyAndApp(t *testing.T) {
+	cases := []struct {
+		name     string
+		manifest string
+		wantErr  string
+	}{
+		{
+			name:     "missing_notify",
+			manifest: `{"name":"fixture","version":"1.0.0","extensions":{"com.lumenlan.kite":{"protocol":"1.5"}}}`,
+			wantErr:  "notify.events",
+		},
+		{
+			name:     "empty_notify_events",
+			manifest: `{"name":"fixture","version":"1.0.0","extensions":{"com.lumenlan.kite":{"protocol":"1.5","notify":{"events":[]}}}}`,
+			wantErr:  "notify.events",
+		},
+		{
+			name:     "unexpected_app_object",
+			manifest: `{"name":"fixture","version":"1.0.0","extensions":{"com.lumenlan.kite":{"protocol":"1.5","notify":{"events":["authz_pending"]},"app":{"views":[]}}}}`,
+			wantErr:  "app",
+		},
+		{
+			name:     "unexpected_app_null",
+			manifest: `{"name":"fixture","version":"1.0.0","extensions":{"com.lumenlan.kite":{"protocol":"1.5","notify":{"events":["authz_pending"]},"app":null}}}`,
+			wantErr:  "app",
+		},
+		{
+			name:     "unexpected_top_level_app",
+			manifest: `{"name":"fixture","version":"1.0.0","app":false,"extensions":{"com.lumenlan.kite":{"protocol":"1.5","notify":{"events":["authz_pending"]}}}}`,
+			wantErr:  "app",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root, dist := t.TempDir(), t.TempDir()
+			t.Chdir(root)
+			if err := os.WriteFile("plugin.json", []byte(tc.manifest), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("RELEASE_TAG", "v1.0.0")
+			err := run([]string{"build", "-dist", dist})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("build error = %v, want it to mention %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 

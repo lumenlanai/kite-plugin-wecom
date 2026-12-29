@@ -8,18 +8,22 @@ a local `stdio` MCP plugin using protocol `1.5` and `handoff` credentials.
 ## Connection
 
 Connect the plugin in Kite with the **Webhook URL** of a WeCom group bot. The
-URL must be HTTPS on `qyapi.weixin.qq.com` under `/cgi-bin/webhook/send`,
-including the bot `key` query parameter. User information, non-default ports,
-other hosts, malformed paths and redirects are rejected with
-`webhook_invalid_host` or `delivery_failed`.
+URL must be HTTPS on `qyapi.weixin.qq.com` under `/cgi-bin/webhook/send` and
+must carry exactly one non-empty `key` query parameter. Missing, empty,
+duplicate, extra or malformed query parameters, user information, non-default
+ports, other hosts, dot segments or non-clean paths and redirects are rejected
+with `webhook_invalid_host` or `delivery_failed`.
 
 ## Tools
 
 - `wecom_send_message` — sends `body` (required, 1–4000 characters) with
   optional `title` (up to 200 characters) and `deepLink` (up to 2048
-  characters) as a `markdown` message. When `deepLink` is a valid HTTPS Kite
-  console URL, the message appends a single read-only console link. Extra fields
-  such as system event keys are rejected (`mcp_input_invalid`).
+  characters) as a `markdown` message. When `deepLink` is a valid HTTPS read-only
+  URL, the message appends a single read-only link labeled `查看详情`. The
+  plugin cannot verify the ownership of a manually supplied link; Kite core
+  system notifications supply their own read-only console URL, and manual calls
+  are gated by `confirmWrite: true`. Extra fields such as system event keys are
+  rejected (`mcp_input_invalid`).
 - `wecom_test_webhook` — sends one read-only test message with the current
   connection and verifies that WeCom accepts it. It takes no arguments.
 
@@ -39,8 +43,9 @@ rejects one-time approval token query parameters (`approvalToken`,
 addresses.
 
 WeCom delivery succeeds only when the webhook returns HTTP 200 JSON with
-`errcode == 0`. Error summaries are redacted so webhook keys never appear in
-responses or logs.
+`errcode == 0`. Failures return only numeric business/HTTP status codes and fixed
+local text; upstream `errmsg` free text is never echoed in `content` or
+`structuredContent`. Webhook keys never appear in responses or logs.
 
 ## Build and verify
 

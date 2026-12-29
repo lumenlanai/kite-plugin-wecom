@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 	"unicode"
@@ -177,6 +178,12 @@ type deliveryError struct {
 
 func (e *deliveryError) Error() string { return e.summary }
 
+func clearBytesList(list [][]byte) {
+	for _, item := range list {
+		clear(item)
+	}
+}
+
 func (p plugin) handle(ctx context.Context, call server.Call) (server.Result, error) {
 	var msg message
 	switch call.Name {
@@ -217,6 +224,7 @@ func (p plugin) handle(ctx context.Context, call server.Call) (server.Result, er
 
 	sensitive := append([][]byte{}, target.sensitive...)
 	sensitive = append(sensitive, creds.secret)
+	defer clearBytesList(sensitive)
 	if err := p.send(ctx, target.url, msg, deepLink, sensitive); err != nil {
 		return errorResult("delivery_failed", err.summary), nil
 	}
@@ -352,22 +360,46 @@ func validateWebhookURL(raw []byte) (webhookTarget, bool) {
 	if !validWebhookPath(u.Path) {
 		return webhookTarget{}, false
 	}
+	if u.RawQuery == "" || strings.Contains(u.RawQuery, "&") {
+		return webhookTarget{}, false
+	}
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil || len(query) != 1 {
+		return webhookTarget{}, false
+	}
+	keys, ok := query["key"]
+	if !ok || len(keys) != 1 || !validQueryValue(keys[0]) {
+		return webhookTarget{}, false
+	}
 	u.Scheme = "https"
 	u.Host = host
 	canonical := u.String()
-	sensitive := [][]byte{[]byte(original), []byte(canonical)}
-	for _, values := range u.Query() {
-		for _, value := range values {
-			if value != "" {
-				sensitive = append(sensitive, []byte(value))
-			}
-		}
-	}
+	sensitive := [][]byte{[]byte(original), []byte(canonical), []byte(keys[0])}
 	return webhookTarget{url: canonical, sensitive: sensitive}, true
 }
 
-func validWebhookPath(path string) bool {
-	return path == wecomWebhookPath || path == wecomWebhookPath+"/"
+func validQueryValue(value string) bool {
+	if value == "" || strings.TrimSpace(value) != value {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func validWebhookPath(pathValue string) bool {
+	if path.Clean(pathValue) != pathValue {
+		return false
+	}
+	for _, segment := range strings.Split(pathValue, "/") {
+		if segment == "." || segment == ".." {
+			return false
+		}
+	}
+	return pathValue == wecomWebhookPath
 }
 
 func validateDeepLink(raw string) (string, bool) {
@@ -476,7 +508,7 @@ func composeMarkdown(title, body, deepLink string) string {
 	}
 	b.WriteString(escapeMarkdown(body))
 	if deepLink != "" {
-		b.WriteString("\n\n[前往控制台](")
+		b.WriteString("\n\n[查看详情](")
 		b.WriteString(deepLink)
 		b.WriteString(")")
 	}
@@ -491,7 +523,7 @@ func (p plugin) send(ctx context.Context, webhookURL string, msg message, deepLi
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return &deliveryError{summary: "failed to encode request"}
+		return &deliveryError{summary: "webhook delivery failed (request encoding failed)"}
 	}
 	return post(ctx, p.client, webhookURL, body, sensitive)
 }
@@ -499,7 +531,7 @@ func (p plugin) send(ctx context.Context, webhookURL string, msg message, deepLi
 func post(ctx context.Context, client doer, webhookURL string, body []byte, sensitive [][]byte) *deliveryError {
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, webhookURL, bytes.NewReader(body))
 	if err != nil {
-		return &deliveryError{summary: "invalid webhook request"}
+		return &deliveryError{summary: "webhook delivery failed (invalid request)"}
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("User-Agent", pluginName+"/"+pluginVersion)
@@ -524,32 +556,28 @@ func post(ctx context.Context, client doer, webhookURL string, body []byte, sens
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
-		return &deliveryError{summary: redactSummary(fmt.Sprintf("upstream returned HTTP %d", response.StatusCode), sensitive)}
+		return &deliveryError{summary: fmt.Sprintf("webhook delivery failed (http_status=%d)", response.StatusCode)}
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, maxResponse+1))
 	if err != nil {
-		return &deliveryError{summary: redactSummary("failed to read upstream response", sensitive)}
+		return &deliveryError{summary: "webhook delivery failed (response read failed)"}
 	}
 	if len(raw) > maxResponse {
-		return &deliveryError{summary: "upstream response too large"}
+		return &deliveryError{summary: "webhook delivery failed (response too large)"}
 	}
 	return checkResponse(raw, sensitive)
 }
 
 func checkResponse(raw []byte, sensitive [][]byte) *deliveryError {
+	_ = sensitive
 	var status struct {
-		ErrCode *int   `json:"errcode"`
-		ErrMsg  string `json:"errmsg"`
+		ErrCode *int `json:"errcode"`
 	}
 	if err := json.Unmarshal(raw, &status); err != nil || status.ErrCode == nil {
-		return &deliveryError{summary: redactSummary("upstream returned an invalid JSON response", sensitive)}
+		return &deliveryError{summary: "webhook delivery failed (invalid response)"}
 	}
 	if *status.ErrCode != 0 {
-		summary := fmt.Sprintf("upstream rejected delivery: errcode=%d", *status.ErrCode)
-		if status.ErrMsg != "" {
-			summary += " (" + status.ErrMsg + ")"
-		}
-		return &deliveryError{summary: redactSummary(summary, sensitive)}
+		return &deliveryError{summary: fmt.Sprintf("webhook delivery failed (errcode=%d)", *status.ErrCode)}
 	}
 	return nil
 }

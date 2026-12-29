@@ -64,7 +64,40 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { re
 type toolReply struct {
 	IsError           bool           `json:"isError"`
 	StructuredContent map[string]any `json:"structuredContent"`
-	raw               string
+	Content           []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	} `json:"content"`
+	raw string
+}
+
+func contentText(reply toolReply) string {
+	var b strings.Builder
+	for _, part := range reply.Content {
+		b.WriteString(part.Text)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func structuredText(t *testing.T, reply toolReply) string {
+	t.Helper()
+	raw, err := json.Marshal(reply.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func requireNoTextInChannels(t *testing.T, reply toolReply, forbidden ...string) {
+	t.Helper()
+	content := contentText(reply)
+	structured := structuredText(t, reply)
+	for _, text := range forbidden {
+		if strings.Contains(content, text) || strings.Contains(structured, text) || strings.Contains(reply.raw, text) {
+			t.Fatalf("result channels contain %q: %s", text, reply.raw)
+		}
+	}
 }
 
 func credentialsMeta(webhookURL, secret string) map[string]json.RawMessage {
@@ -184,7 +217,7 @@ func TestSendMessageWithAndWithoutDeepLink(t *testing.T) {
 				t.Fatalf("unexpected request: %+v", call)
 			}
 			rawBody := string(call.body)
-			for _, forbidden := range []string{`@all`, `<at`, `](https://evil.example)`, `"callback"`, `"value"`, `"confirm"`} {
+			for _, forbidden := range []string{`@all`, `<at`, `](https://evil.example)`, `"callback"`, `"value"`, `"confirm"`, "前往控制台"} {
 				if strings.Contains(rawBody, forbidden) {
 					t.Fatalf("request body contains %q: %s", forbidden, rawBody)
 				}
@@ -200,14 +233,14 @@ func TestSendMessageWithAndWithoutDeepLink(t *testing.T) {
 				}
 			}
 			if tc.deepLink != "" {
-				wantLink := "[前往控制台](" + tc.deepLink + ")"
+				wantLink := "[查看详情](" + tc.deepLink + ")"
 				if !strings.Contains(content, wantLink) {
-					t.Fatalf("markdown content lacks console link %q: %q", wantLink, content)
+					t.Fatalf("markdown content lacks read-only link %q: %q", wantLink, content)
 				}
-				if strings.Count(content, "前往控制台") != 1 {
-					t.Fatalf("expected exactly one read-only console link: %q", content)
+				if strings.Count(content, "查看详情") != 1 {
+					t.Fatalf("expected exactly one read-only link: %q", content)
 				}
-			} else if strings.Contains(content, "前往控制台") || strings.Contains(content, "](http") {
+			} else if strings.Contains(content, "查看详情") || strings.Contains(content, "](http") {
 				t.Fatalf("unlinked message contains a link: %q", content)
 			}
 		})
@@ -235,7 +268,7 @@ func TestTestWebhookIsReadOnly(t *testing.T) {
 	if !strings.Contains(content, "read-only test message") {
 		t.Fatalf("test message content = %q", content)
 	}
-	for _, forbidden := range []string{"前往控制台", "http", `"callback"`, `"value"`, `"singleTitle"`, "approvalToken", "confirmToken"} {
+	for _, forbidden := range []string{"前往控制台", "查看详情", "http", `"callback"`, `"value"`, `"singleTitle"`, "approvalToken", "confirmToken"} {
 		if strings.Contains(rawBody, forbidden) {
 			t.Fatalf("test webhook contains %q: %s", forbidden, rawBody)
 		}
@@ -245,7 +278,6 @@ func TestTestWebhookIsReadOnly(t *testing.T) {
 func TestWebhookURLValidation(t *testing.T) {
 	valid := []string{
 		"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=wecom-key-abc",
-		"https://qyapi.weixin.qq.com/cgi-bin/webhook/send/",
 		"https://qyapi.weixin.qq.com:443/cgi-bin/webhook/send?key=wecom-key-abc",
 	}
 	invalid := []string{
@@ -256,7 +288,17 @@ func TestWebhookURLValidation(t *testing.T) {
 		"https://user:pass@qyapi.weixin.qq.com/cgi-bin/webhook/send?key=wecom-key-abc",
 		"https://qyapi.weixin.qq.com:8443/cgi-bin/webhook/send?key=wecom-key-abc",
 		"https://qyapi.weixin.qq.com/",
+		"https://qyapi.weixin.qq.com/cgi-bin/webhook/send",
+		"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?",
+		"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=",
+		"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=%20",
+		"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=one&key=two",
+		"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=wecom-key-abc&foo=bar",
+		"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?KEY=wecom-key-abc",
+		"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=%zz",
+		"https://qyapi.weixin.qq.com/cgi-bin/webhook/send/?key=wecom-key-abc",
 		"https://qyapi.weixin.qq.com/cgi-bin/webhook/send/extra?key=wecom-key-abc",
+		"https://qyapi.weixin.qq.com/cgi-bin/webhook/./send?key=wecom-key-abc",
 		"https://qyapi.weixin.qq.com/cgi-bin/webhook/other?key=wecom-key-abc",
 		"https://qyapi.weixin.qq.com/cgi-bin/webhook/send/../other?key=wecom-key-abc",
 		"https://qyapi.weixin.qq.com/cgi-bin/webhook/%73end?key=wecom-key-abc",
@@ -323,6 +365,7 @@ func TestDeepLinkValidation(t *testing.T) {
 }
 
 func TestHTTP200BusinessCodeStrict(t *testing.T) {
+	const upstreamText = "UPSTREAM_FREE_TEXT_SAMPLE receipt for SAMPLE_ONLY"
 	cases := []struct {
 		name       string
 		status     int
@@ -331,12 +374,13 @@ func TestHTTP200BusinessCodeStrict(t *testing.T) {
 		wantDetail string
 	}{
 		{"ok_zero", http.StatusOK, `{"errcode":0,"errmsg":"ok"}`, true, ""},
-		{"nonzero_errcode", http.StatusOK, `{"errcode":93000,"errmsg":"invalid key"}`, false, "errcode=93000"},
-		{"missing_errcode", http.StatusOK, `{}`, false, "invalid"},
-		{"invalid_json", http.StatusOK, `not-json`, false, "invalid"},
-		{"wrong_type", http.StatusOK, `{"errcode":"0"}`, false, "invalid"},
-		{"http_500", http.StatusInternalServerError, `{"errcode":0}`, false, "HTTP 500"},
-		{"http_302", http.StatusFound, `{"errcode":0}`, false, "HTTP 302"},
+		{"nonzero_errcode", http.StatusOK, `{"errcode":93000,"errmsg":"` + upstreamText + `"}`, false, "errcode=93000"},
+		{"missing_errcode", http.StatusOK, `{}`, false, "invalid response"},
+		{"null_errcode", http.StatusOK, `{"errcode":null,"errmsg":"` + upstreamText + `"}`, false, "invalid response"},
+		{"invalid_json", http.StatusOK, upstreamText, false, "invalid response"},
+		{"wrong_type", http.StatusOK, `{"errcode":"0","errmsg":"` + upstreamText + `"}`, false, "invalid response"},
+		{"http_500", http.StatusInternalServerError, upstreamText, false, "http_status=500"},
+		{"http_302", http.StatusFound, upstreamText, false, "http_status=302"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -351,6 +395,7 @@ func TestHTTP200BusinessCodeStrict(t *testing.T) {
 			if !strings.Contains(strings.ToLower(errorMessage(reply)), strings.ToLower(tc.wantDetail)) {
 				t.Fatalf("summary = %q, want it to mention %q", errorMessage(reply), tc.wantDetail)
 			}
+			requireNoTextInChannels(t, reply, upstreamText, "receipt for", "SAMPLE_ONLY")
 		})
 	}
 }
@@ -419,23 +464,20 @@ func TestCredentialsErrorsAndRedaction(t *testing.T) {
 		reply := invoke(t, srv, toolSend, `{"body":"hello"}`, map[string]json.RawMessage{server.MetaCredentials: json.RawMessage(`[]`)})
 		requireError(t, reply, "ops_permission_denied")
 	})
-	t.Run("summary_redacted", func(t *testing.T) {
+	t.Run("upstream_free_text_never_echoed", func(t *testing.T) {
 		const (
-			keyValue = "wecom-key-abc"
-			webhook  = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + keyValue
-			upstream = `{"errcode":93000,"errmsg":"invalid key wecom-key-abc for https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=wecom-key-abc"}`
+			keyValue    = "wecom-key-abc"
+			webhook     = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=" + keyValue
+			upstreamMsg = "UPSTREAM_FREE_TEXT_SAMPLE receipt for SAMPLE_ONLY"
+			upstream    = `{"errcode":93000,"errmsg":"` + upstreamMsg + ` key ` + keyValue + ` at ` + webhook + `"}`
 		)
 		fake := &fakeDoer{body: upstream}
 		srv, _ := newServer(fake, func() time.Time { return testNow })
 		reply := invoke(t, srv, toolSend, `{"body":"hello"}`, credentialsMeta(webhook, "SECRET123"))
 		requireError(t, reply, "delivery_failed")
-		for _, forbidden := range []string{keyValue, "SECRET123", webhook} {
-			if strings.Contains(reply.raw, forbidden) {
-				t.Fatalf("response leaked %q: %s", forbidden, reply.raw)
-			}
-		}
-		if !strings.Contains(errorMessage(reply), "[redacted]") {
-			t.Fatalf("summary was not redacted: %q", errorMessage(reply))
+		requireNoTextInChannels(t, reply, keyValue, "SECRET123", webhook, "UPSTREAM_FREE_TEXT_SAMPLE", "receipt for", "SAMPLE_ONLY")
+		if got := errorMessage(reply); got != "webhook delivery failed (errcode=93000)" {
+			t.Fatalf("summary = %q, want fixed local summary", got)
 		}
 	})
 	t.Run("network_error_redacted", func(t *testing.T) {
@@ -469,6 +511,8 @@ func TestInputValidation(t *testing.T) {
 		`{"body":123}`,
 		`{"body":"hello","event":"authz_pending"}`,
 		`{"body":"hello","extra":1}`,
+		`{"body":"hello","title":null}`,
+		`{"body":"hello","deepLink":null}`,
 		string(longBody),
 		string(longTitle),
 		string(longLink),
